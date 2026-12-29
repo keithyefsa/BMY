@@ -5,6 +5,7 @@ the same Werkzeug password-hash format as BMY app_users; raw passwords and hashe
 are never returned to the browser.
 """
 import os
+import base64
 import json
 import re
 import secrets
@@ -75,6 +76,32 @@ def load_system(cur, lock=False):
 def save_system(cur, state):
     cur.execute("UPDATE gpc_system SET state=%s::jsonb, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE system_id=1 RETURNING version", (json.dumps(pack_state(state)),))
     return int(cur.fetchone()[0])
+
+
+AGREEMENT_VERSION = "1"
+# Must match the wording shown by the frontend. Change both, and the version, together.
+AGREEMENT_TEXT = """By accepting phone stock, the agent agrees to:
+1. Keep every allocated phone safe and in good condition.
+2. Keep serial numbers and stock movements traceable. Do not swap, lend or transfer stock without Admin approval.
+3. Record every sale accurately with the correct customer, selling price and payment details.
+4. Never sell, conceal, give away or personally use business stock without permission.
+5. Earn only the commission assigned to the specific phone sold. Commission belongs to the individual phone, not a flat agent rate.
+6. Immediately report loss, damage, theft, disputes or stock discrepancies to the Admin.
+7. Return unsold stock and business property when requested or when the working relationship ends.
+8. Cooperate with stock counts and account for all phones in your custody and recorded transactions.
+Misuse, unexplained shortages, false records or failure to account for stock may lead to deactivation and further action by the business."""
+SIGNATURE_PREFIX = "data:image/png;base64,"
+
+
+def must_sign(cur, state, actor):
+    """True only for agents created with sign_required who have not signed yet."""
+    if actor.get("kind") != "agent":
+        return False
+    agent = next((a for a in state.get("agents", []) if str(a.get("id")) == str(actor.get("id"))), None)
+    if not agent or not agent.get("sign_required"):
+        return False
+    cur.execute("SELECT 1 FROM gpc_agreement_signatures WHERE agent_id=%s", (int(actor["id"]),))
+    return cur.fetchone() is None
 
 
 def token_actor():
@@ -182,7 +209,8 @@ def login():
                     if not agent.get("on"):
                         return jsonify({"error": "This account is deactivated. Contact the admin."}), 403
                     actor = {"kind": "agent", "id": agent.get("id")}
-        return jsonify({"status": "success", "token": serializer().dumps(actor), "expires_in": TOKEN_MAX_AGE, "actor": actor, "state": public_state(state, actor), "version": version}), 200
+                pending = must_sign(cur, state, actor)
+        return jsonify({"status": "success", "token": serializer().dumps(actor), "expires_in": TOKEN_MAX_AGE, "actor": actor, "state": public_state(state, actor), "version": version, "must_sign": pending}), 200
     except Exception:
         current_app.logger.exception("GPC login failed")
         return jsonify({"error": "Unable to complete sign in."}), 500
@@ -236,7 +264,7 @@ def create_agent():
                 if email in admin_names(state) or any(str(a.get("email") or a.get("user") or "").strip().lower() == email for a in state.get("agents", [])):
                     return jsonify({"error": "That email address is already in use."}), 409
                 agent = {"id": int(time.time() * 1000000) + secrets.randbelow(1000), "name": name, "phone": phone,
-                         "user": email, "email": email, "pw": generate_password_hash(password), "rate": rate, "on": True}
+                         "user": email, "email": email, "pw": generate_password_hash(password), "rate": rate, "on": True, "sign_required": True}
                 state.setdefault("agents", []).append(agent)
                 version = save_system(cur, state)
         return jsonify({"status": "created", "agent": {k: v for k, v in agent.items() if k != "pw"}, "version": version}), 201
@@ -270,13 +298,65 @@ def reset_agent_password(agent_id):
         return jsonify({"error": "Unable to reset agent password."}), 500
 
 
+@bp.post("/api/gpc/agreement/sign")
+@require_gpc
+@limiter.limit("30 per hour")
+def sign_agreement():
+    actor = g.gpc_actor
+    if actor.get("kind") != "agent":
+        return jsonify({"error": "Only agents sign the agreement."}), 403
+    body = request.get_json(silent=True) or {}
+    name = " ".join(str(body.get("name") or "").split())
+    signature = body.get("signature")
+    if body.get("agreed") is not True:
+        return jsonify({"error": "Tick the box to accept the agreement."}), 400
+    if not isinstance(signature, str) or not signature.startswith(SIGNATURE_PREFIX) or len(signature) > 200_000:
+        return jsonify({"error": "Draw your signature and try again."}), 400
+    try:
+        if not base64.b64decode(signature[len(SIGNATURE_PREFIX):], validate=True).startswith(b"\x89PNG"):
+            raise ValueError("Not a PNG")
+    except ValueError:
+        return jsonify({"error": "Draw your signature and try again."}), 400
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                _enabled, state, _version = load_system(cur)
+                agent = next((a for a in state.get("agents", []) if str(a.get("id")) == str(actor.get("id"))), None)
+                if name.lower() != " ".join(str(agent.get("name") or "").split()).lower():
+                    return jsonify({"error": "Type your full name exactly as shown on your account."}), 400
+                # A signature is never overwritten once recorded.
+                cur.execute("INSERT INTO gpc_agreement_signatures (agent_id, signed_name, signature, agreement_version, agreement_text) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (agent_id) DO NOTHING",
+                            (int(actor["id"]), name, signature, AGREEMENT_VERSION, AGREEMENT_TEXT))
+        return jsonify({"status": "signed"}), 200
+    except Exception:
+        current_app.logger.exception("GPC agreement signing failed")
+        return jsonify({"error": "Unable to save your signature."}), 500
+
+
+@bp.get("/api/gpc/agreement/signatures")
+@require_gpc
+def list_signatures():
+    """The admin sees every signature; an agent sees only their own."""
+    actor = g.gpc_actor
+    sql = "SELECT agent_id, signed_name, signature, agreement_version, signed_at FROM gpc_agreement_signatures"
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            if actor["kind"] == "owner":
+                cur.execute(sql + " ORDER BY signed_at DESC")
+            else:
+                cur.execute(sql + " WHERE agent_id=%s", (int(actor["id"]),))
+            rows = cur.fetchall()
+    return jsonify({"signatures": [{"agent_id": r[0], "name": r[1], "signature": r[2], "version": r[3], "signed_at": r[4].isoformat()} for r in rows]}), 200
+
+
 @bp.get("/api/gpc/state")
 @require_gpc
 def get_state():
     with get_db_connection() as conn:
         with conn.cursor() as cur:
             enabled, state, version = load_system(cur)
-    return jsonify({"state": public_state(state, g.gpc_actor), "actor": g.gpc_actor, "version": version}), 200
+            pending = must_sign(cur, state, g.gpc_actor)
+    return jsonify({"state": public_state(state, g.gpc_actor), "actor": g.gpc_actor, "version": version, "must_sign": pending}), 200
 
 
 def agent_state_is_safe(old, new, actor):
@@ -358,6 +438,8 @@ def put_state():
                 if not enabled:
                     return jsonify({"error": "GPC is deactivated."}), 403
                 actor = g.gpc_actor
+                if must_sign(cur, old, actor):
+                    return jsonify({"error": "Sign the Agent Agreement first."}), 403
                 try:
                     client_version = int(incoming.pop("_version"))
                 except (TypeError, ValueError, KeyError):

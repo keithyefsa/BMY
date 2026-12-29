@@ -281,3 +281,13 @@ ALTER TABLE gpc_system ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 
 INSERT INTO gpc_system (system_id, enabled, state)
 VALUES (1, TRUE, '{"gpc_db_v2":{"owner":null,"agents":[],"stock":[],"pays":[]},"gpc_receipts_v1":[],"gpc_next_v1":1}'::jsonb)
 ON CONFLICT (system_id) DO NOTHING;
+
+-- GPC agent agreement signatures (kept apart from the state document)
+CREATE TABLE IF NOT EXISTS gpc_agreement_signatures (
+    agent_id BIGINT PRIMARY KEY,
+    signed_name TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    agreement_version TEXT NOT NULL,
+    agreement_text TEXT NOT NULL,
+    signed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
