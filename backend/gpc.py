@@ -29,7 +29,7 @@ def unpack_state(raw):
     """Read either the exact legacy localStorage-key layout or the API shape."""
     if isinstance(raw, dict) and LEGACY_DB_KEY in raw:
         db = raw.get(LEGACY_DB_KEY) or {}
-        return {"owner": db.get("owner"), "owner_user": db.get("owner_user"), "owner_email": db.get("owner_email"), "owner_name": db.get("owner_name"), "agents": db.get("agents", []),
+        return {"owner": db.get("owner"), "owner_user": db.get("owner_user"), "owner_email": db.get("owner_email"), "owner_name": db.get("owner_name"), "owner_temp": db.get("owner_temp"), "agents": db.get("agents", []),
                 "stock": db.get("stock", []), "pays": db.get("pays", []),
                 "receipts": raw.get(LEGACY_RECEIPTS_KEY, []),
                 "next_no": raw.get(LEGACY_NEXT_KEY, 1)}
@@ -38,7 +38,7 @@ def unpack_state(raw):
 
 def pack_state(state):
     """Persist under the original browser storage keys for exact format continuity."""
-    return {LEGACY_DB_KEY: {"owner": state.get("owner"), "owner_user": state.get("owner_user"), "owner_email": state.get("owner_email"), "owner_name": state.get("owner_name"), "agents": state.get("agents", []),
+    return {LEGACY_DB_KEY: {"owner": state.get("owner"), "owner_user": state.get("owner_user"), "owner_email": state.get("owner_email"), "owner_name": state.get("owner_name"), "owner_temp": state.get("owner_temp"), "agents": state.get("agents", []),
                             "stock": state.get("stock", []), "pays": state.get("pays", [])},
             LEGACY_RECEIPTS_KEY: state.get("receipts", []),
             LEGACY_NEXT_KEY: state.get("next_no", 1)}
@@ -104,6 +104,17 @@ def must_sign(cur, state, actor):
     return cur.fetchone() is None
 
 
+def must_change(state, actor):
+    """True while the account still uses a password that someone else set for it."""
+    if actor.get("kind") == "owner":
+        return bool(state.get("owner_temp"))
+    agent = next((a for a in state.get("agents", []) if str(a.get("id")) == str(actor.get("id"))), None)
+    return bool(agent and agent.get("temp_pw"))
+
+
+CHANGE_FIRST = "Set a new password first."
+
+
 def token_actor():
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
@@ -135,6 +146,8 @@ def require_gpc(view):
                 agent = next((a for a in state.get("agents", []) if str(a.get("id")) == str(actor.get("id"))), None)
                 if not agent or not agent.get("on"):
                     return jsonify({"error": "This agent account is deactivated."}), 403
+            if must_change(state, actor) and request.endpoint not in ("gpc.get_state", "gpc.change_password"):
+                return jsonify({"error": CHANGE_FIRST}), 403
             g.gpc_actor = actor
             return view(*args, **kwargs)
         except Exception:
@@ -210,7 +223,8 @@ def login():
                         return jsonify({"error": "This account is deactivated. Contact the admin."}), 403
                     actor = {"kind": "agent", "id": agent.get("id")}
                 pending = must_sign(cur, state, actor)
-        return jsonify({"status": "success", "token": serializer().dumps(actor), "expires_in": TOKEN_MAX_AGE, "actor": actor, "state": public_state(state, actor), "version": version, "must_sign": pending}), 200
+                change = must_change(state, actor)
+        return jsonify({"status": "success", "token": serializer().dumps(actor), "expires_in": TOKEN_MAX_AGE, "actor": actor, "state": public_state(state, actor), "version": version, "must_sign": pending, "must_change": change}), 200
     except Exception:
         current_app.logger.exception("GPC login failed")
         return jsonify({"error": "Unable to complete sign in."}), 500
@@ -227,9 +241,11 @@ def require_owner(view):
         try:
             with get_db_connection() as conn:
                 with conn.cursor() as cur:
-                    enabled, _state, _version = load_system(cur)
+                    enabled, state, _version = load_system(cur)
             if not enabled:
                 return jsonify({"error": "GPC is deactivated."}), 403
+            if must_change(state, actor):
+                return jsonify({"error": CHANGE_FIRST}), 403
         except Exception:
             current_app.logger.exception("GPC owner authorization failed")
             return jsonify({"error": "Unable to verify GPC access."}), 500
@@ -264,7 +280,7 @@ def create_agent():
                 if email in admin_names(state) or any(str(a.get("email") or a.get("user") or "").strip().lower() == email for a in state.get("agents", [])):
                     return jsonify({"error": "That email address is already in use."}), 409
                 agent = {"id": int(time.time() * 1000000) + secrets.randbelow(1000), "name": name, "phone": phone,
-                         "user": email, "email": email, "pw": generate_password_hash(password), "rate": rate, "on": True, "sign_required": True}
+                         "user": email, "email": email, "pw": generate_password_hash(password), "rate": rate, "on": True, "sign_required": True, "temp_pw": True}
                 state.setdefault("agents", []).append(agent)
                 version = save_system(cur, state)
         return jsonify({"status": "created", "agent": {k: v for k, v in agent.items() if k != "pw"}, "version": version}), 201
@@ -291,6 +307,7 @@ def reset_agent_password(agent_id):
                 if not agent:
                     return jsonify({"error": "Agent not found."}), 404
                 agent["pw"] = generate_password_hash(password)
+                agent["temp_pw"] = True
                 version = save_system(cur, state)
         return jsonify({"status": "ok", "version": version}), 200
     except Exception:
@@ -356,7 +373,7 @@ def get_state():
         with conn.cursor() as cur:
             enabled, state, version = load_system(cur)
             pending = must_sign(cur, state, g.gpc_actor)
-    return jsonify({"state": public_state(state, g.gpc_actor), "actor": g.gpc_actor, "version": version, "must_sign": pending}), 200
+    return jsonify({"state": public_state(state, g.gpc_actor), "actor": g.gpc_actor, "version": version, "must_sign": pending, "must_change": must_change(state, g.gpc_actor)}), 200
 
 
 def agent_state_is_safe(old, new, actor):
@@ -451,6 +468,7 @@ def put_state():
                 incoming["owner_user"] = old.get("owner_user")
                 incoming["owner_email"] = old.get("owner_email")
                 incoming["owner_name"] = old.get("owner_name")
+                incoming["owner_temp"] = old.get("owner_temp")
                 if actor["kind"] == "agent":
                     if not agent_state_is_safe(old, incoming, actor):
                         return jsonify({"error": "Agents can only record their own sales."}), 403
@@ -467,6 +485,7 @@ def put_state():
                         if existing:
                             clean_agent = dict(agent)
                             clean_agent["pw"] = existing.get("pw")
+                            clean_agent["temp_pw"] = existing.get("temp_pw")
                             merged_agents.append(clean_agent)
                     incoming["agents"] = merged_agents
                     new_version = save_system(cur, incoming)
@@ -476,6 +495,39 @@ def put_state():
     except Exception:
         current_app.logger.exception("GPC state save failed")
         return jsonify({"error": "Unable to save GPC data."}), 500
+
+
+@bp.post("/api/gpc/password")
+@require_gpc
+@limiter.limit("10 per hour", key_func=lambda: request.headers.get("Authorization", ""))
+def change_password():
+    """Replace a temporary password with one only the account holder knows."""
+    actor = g.gpc_actor
+    password = (request.get_json(silent=True) or {}).get("password")
+    if not isinstance(password, str) or len(password) < 8:
+        return jsonify({"error": "Password must contain at least 8 characters."}), 400
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                _enabled, state, version = load_system(cur, lock=True)
+                if not must_change(state, actor):
+                    return jsonify({"error": "There is no temporary password to replace."}), 409
+                agent = None
+                if actor["kind"] == "agent":
+                    agent = next(a for a in state.get("agents", []) if str(a.get("id")) == str(actor.get("id")))
+                if check_password_hash((agent["pw"] if agent else state.get("owner")) or "", password):
+                    return jsonify({"error": "Choose a password different from the temporary one."}), 400
+                if agent:
+                    agent["pw"] = generate_password_hash(password)
+                    agent["temp_pw"] = False
+                else:
+                    state["owner"] = generate_password_hash(password)
+                    state["owner_temp"] = False
+                version = save_system(cur, state)
+        return jsonify({"status": "ok", "version": version}), 200
+    except Exception:
+        current_app.logger.exception("GPC password change failed")
+        return jsonify({"error": "Unable to change password."}), 500
 
 
 @bp.post("/api/gpc/admin/profile")

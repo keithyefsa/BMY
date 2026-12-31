@@ -1540,13 +1540,13 @@ def ensure_schema():
 def gpc_unpack(raw):
     if isinstance(raw, dict) and "gpc_db_v2" in raw:
         db = raw.get("gpc_db_v2") or {}
-        return {"owner": db.get("owner"), "owner_user": db.get("owner_user"), "owner_email": db.get("owner_email"), "owner_name": db.get("owner_name"), "agents": db.get("agents", []), "stock": db.get("stock", []),
+        return {"owner": db.get("owner"), "owner_user": db.get("owner_user"), "owner_email": db.get("owner_email"), "owner_name": db.get("owner_name"), "owner_temp": db.get("owner_temp"), "agents": db.get("agents", []), "stock": db.get("stock", []),
                 "pays": db.get("pays", []), "receipts": raw.get("gpc_receipts_v1", []), "next_no": raw.get("gpc_next_v1", 1)}
     return raw or {"owner": None, "agents": [], "stock": [], "pays": [], "receipts": [], "next_no": 1}
 
 
 def gpc_pack(state):
-    return {"gpc_db_v2": {"owner": state.get("owner"), "owner_user": state.get("owner_user"), "owner_email": state.get("owner_email"), "owner_name": state.get("owner_name"), "agents": state.get("agents", []), "stock": state.get("stock", []), "pays": state.get("pays", [])},
+    return {"gpc_db_v2": {"owner": state.get("owner"), "owner_user": state.get("owner_user"), "owner_email": state.get("owner_email"), "owner_name": state.get("owner_name"), "owner_temp": state.get("owner_temp"), "agents": state.get("agents", []), "stock": state.get("stock", []), "pays": state.get("pays", [])},
             "gpc_receipts_v1": state.get("receipts", []), "gpc_next_v1": state.get("next_no", 1)}
 
 @bp.get("/api/platform/gpc")
@@ -1608,6 +1608,7 @@ def platform_gpc_reset_owner():
             raise Bad("GPC has not been initialized.", 404)
         state = gpc_unpack(row["state"])
         state["owner"] = digest
+        state["owner_temp"] = True
         cur.execute("UPDATE gpc_system SET state=%s::jsonb, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE system_id=1", (json.dumps(gpc_pack(state)),))
         return {"status": "ok", "message": "GPC admin password reset."}
     return run(go)
@@ -1655,6 +1656,7 @@ def platform_gpc_reset_agent(agent_id):
         if not agent:
             raise Bad("GPC agent not found.", 404)
         agent["pw"] = generate_password_hash(password)
+        agent["temp_pw"] = True
         cur.execute("UPDATE gpc_system SET state=%s::jsonb, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE system_id=1", (json.dumps(gpc_pack(state)),))
         return {"status": "ok", "message": "Agent password reset."}
     return run(go)
